@@ -17,6 +17,9 @@ from util import utils, settings, trackers
 from util.focusNavigator import FocusNavigator
 from util.utils import DEBUG
 
+# How long the old stage stays up if its replacement never gets drawn (ms).
+STAGE_SWAP_TIMEOUT = 2000
+
 class ScreensaverManager(GObject.Object):
     """
     The ScreensaverManager is the central point where most major decision are made,
@@ -342,10 +345,16 @@ class ScreensaverManager(GObject.Object):
         self.grab_stage()
         self.stage.connect("needs-refresh", self.queue_refresh_stage)
         if self.old_stage:
-            self.old_stage.hide()
-            self.old_stage.destroy_stage()
-            self.old_stage = None
-            self.stage_refreshed()
+            # The new stage isn't shown until it has drawn its first frame. Keep the old
+            # one up until then, or the unlocked desktop shows through in between. Only the
+            # new stage may keep raising itself though, or the two would fight over the top.
+            self.old_stage.gdk_filter.stop()
+            trackers.con_tracker_get().connect_after(self.stage,
+                                                     "draw",
+                                                     self.on_new_stage_drawn)
+            trackers.timer_tracker_get().start("finish-stage-refresh",
+                                               STAGE_SWAP_TIMEOUT,
+                                               self.finish_stage_refresh)
 
         status.Active = True
 
@@ -353,11 +362,44 @@ class ScreensaverManager(GObject.Object):
 
         self.start_timers()
 
+    def on_new_stage_drawn(self, stage, cr):
+        trackers.con_tracker_get().disconnect(stage, "draw", self.on_new_stage_drawn)
+
+        # The frame only reaches the X server once drawing is done.
+        trackers.timer_tracker_get().add_idle("finish-stage-refresh", self.finish_stage_refresh)
+
+        return False
+
+    def finish_stage_refresh(self):
+        self.destroy_old_stage()
+        self.stage_refreshed()
+
+        return False
+
+    def destroy_old_stage(self):
+        trackers.timer_tracker_get().cancel("finish-stage-refresh")
+
+        if self.old_stage is None:
+            return
+
+        if self.stage is not None:
+            trackers.con_tracker_get().disconnect(self.stage, "draw", self.on_new_stage_drawn)
+
+        self.old_stage.hide()
+        self.old_stage.destroy_stage()
+        self.old_stage = None
+
     def despawn_stage(self):
         """
         The stage is destroyed, our status
         is updated, timer is canceled and active-changed is fired.
         """
+        if self.old_stage is not None:
+            # A refresh was still waiting for the new stage to be drawn.
+            self.destroy_old_stage()
+            self.refreshing = False
+            self.refresh_again = False
+
         self.stage.cancel_unlocking()
         self.stage.hide()
 
@@ -401,7 +443,7 @@ class ScreensaverManager(GObject.Object):
             GLib.source_remove(self.grab_retry_id)
             self.grab_retry_id = 0
 
-    def queue_refresh_stage(self, stage):
+    def queue_refresh_stage(self, stage=None):
         """
         Queues a complete refresh of the stage, resizing the screen if necessary,
         reconstructing the individual monitor objects, etc...
@@ -450,6 +492,11 @@ class ScreensaverManager(GObject.Object):
         login manager, so we first check if we have a stage.
         """
         if self.stage is None:
+            return
+
+        if self.old_stage is not None:
+            # Still swapping in the previous stage, go again once it's drawn.
+            self.refresh_again = True
             return
 
         DEBUG("Stage: refreshing")
